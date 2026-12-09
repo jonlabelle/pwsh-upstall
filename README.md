@@ -54,9 +54,9 @@ irm 'https://raw.githubusercontent.com/jonlabelle/pwsh-upstall/refs/heads/main/p
 
 The Windows script installs the official ZIP package for every selected release.
 
-| Release     | Package                    | Install location                         |
-| ----------- | -------------------------- | ---------------------------------------- |
-| Stable      | `PowerShell-<ver>-win-*.zip` | `%ProgramFiles%\PowerShell\<major>`       |
+| Release     | Package                      | Install location                            |
+| ----------- | ---------------------------- | ------------------------------------------- |
+| Stable      | `PowerShell-<ver>-win-*.zip` | `%ProgramFiles%\PowerShell\<major>`         |
 | Prereleases | `PowerShell-<ver>-win-*.zip` | `%ProgramFiles%\PowerShell\<major>-preview` |
 
 For ZIP-based installs, the script:
