@@ -75,7 +75,8 @@ try
     Remove-Item -LiteralPath $installDir -Recurse -Force
 
     Invoke-PwshUpstallWindows -Force -OutDir $downloadDir
-    if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne '7.7.0') { throw 'Install did not create a marker.' }
+    $markerLines = @(Get-Content -LiteralPath $marker | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
+    if ($markerLines.Count -ne 1 -or $markerLines[0] -ne '7.7.0') { throw 'Install did not create a marker.' }
     Set-Content -LiteralPath $marker -Value '8.0.0'
     $failure = $null
     try { Invoke-PwshUpstallWindows -Uninstall }
@@ -87,7 +88,8 @@ try
     Set-Content -LiteralPath $marker -Value '7.7.0'
     $script:testRelease.tag_name = 'v7.7.1'
     Invoke-PwshUpstallWindows -Force -OutDir $downloadDir
-    if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne '7.7.1') { throw 'Upgrade did not replace the marker.' }
+    $markerLines = @(Get-Content -LiteralPath $marker | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
+    if ($markerLines.Count -ne 1 -or $markerLines[0] -ne '7.7.1') { throw 'Upgrade did not replace the marker.' }
     if ((Get-Content -LiteralPath (Join-Path $installDir 'pwsh.exe') -Raw).Trim() -ne 'new') { throw 'Upgrade did not replace the package.' }
 
     Invoke-PwshUpstallWindows -Uninstall -WhatIf

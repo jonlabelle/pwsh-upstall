@@ -280,7 +280,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
             throw 'pwsh-upstall ZIP install marker was not created.'
           }
-          if ((Get-Content -LiteralPath $marker -Raw).Trim() -ne $version) {
+          $markerLines = @(Get-Content -LiteralPath $marker | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
+          if ($markerLines.Count -ne 1 -or $markerLines[0].Trim() -ne $version) {
             throw 'pwsh-upstall ZIP install marker does not match the installed version.'
           }
 

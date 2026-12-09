@@ -785,7 +785,8 @@ function Invoke-PwshUpstallWindows
                 $markerPath = Join-Path -Path $directory.FullName -ChildPath $script:PwshUpstallMarkerName
                 if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
 
-                $version = ([string](Get-Content -LiteralPath $markerPath -Raw)).Trim()
+                $markerLines = @(Get-Content -LiteralPath $markerPath | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
+                $version = if ($markerLines.Count -eq 1) { $markerLines[0].Trim() } else { '' }
                 if ($version -notmatch '^\d+\.\d+\.\d+(-.+)?$' -or
                     (Get-PwshInstallDirectoryName -Version $version) -ine $directory.Name)
                 {
@@ -936,7 +937,12 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             throw "The package [$ZipPath] does not contain pwsh.exe."
         }
 
-        Set-Content -LiteralPath (Join-Path -Path $stagingDirectory -ChildPath $script:PwshUpstallMarkerName) -Value $Version -Encoding UTF8
+        $markerContent = @(
+            '# Marks this installation as managed by PowerShell Upstall.'
+            '# https://github.com/jonlabelle/pwsh-upstall'
+            $Version
+        )
+        Set-Content -LiteralPath (Join-Path -Path $stagingDirectory -ChildPath $script:PwshUpstallMarkerName) -Value $markerContent -Encoding UTF8
 
         # Swap directories so a failed install leaves the previous files in place.
         $hadExisting = Test-Path -LiteralPath $InstallDirectory
