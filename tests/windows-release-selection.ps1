@@ -6,7 +6,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '../pwsh-upstall-windows.ps1'
+$scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\pwsh-upstall-windows.ps1'
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
@@ -88,7 +88,7 @@ function New-TestRelease
 
 function Assert-SelectedRelease
 {
-    param([string]$Selector, [string]$Arch, [string]$ExpectedTag, [string]$ExpectedType)
+    param([string]$Selector, [string]$Arch, [string]$ExpectedTag)
 
     $release = Get-Release -TagName $Selector -Arch $Arch
     if ($release.tag_name -ne $ExpectedTag)
@@ -97,16 +97,16 @@ function Assert-SelectedRelease
     }
 
     $asset = Select-Asset -Release $release -Arch $Arch
-    if ($asset.InstallerType -ne $ExpectedType)
+    if ($asset.Asset.browser_download_url -notlike "*win-$Arch.zip")
     {
-        throw "Selector [$Selector] chose [$($asset.InstallerType)] instead of [$ExpectedType]."
+        throw "Selector [$Selector] did not choose a ZIP package for [$Arch]."
     }
 }
 
 $apiBase = 'https://api.github.com/repos/PowerShell/PowerShell'
 $script:releaseFixture = @(
-    New-TestRelease -Tag 'v7.6.9' -Arch 'x64' -Extension 'msi'
-    New-TestRelease -Tag 'v7.6.10' -Arch 'x64' -Extension 'msi'
+    New-TestRelease -Tag 'v7.6.9' -Arch 'x64' -Extension 'zip'
+    New-TestRelease -Tag 'v7.6.10' -Arch 'x64' -Extension 'zip'
     New-TestRelease -Tag 'v7.7.0' -Arch 'x64' -Extension 'zip'
     New-TestRelease -Tag 'v7.8.0' -Arch 'arm64' -Extension 'zip'
     New-TestRelease -Tag 'v7.9.0' -Arch 'x64' -Extension 'zip' -Draft $true
@@ -114,14 +114,28 @@ $script:releaseFixture = @(
     New-TestRelease -Tag 'v7.11.0-preview.1' -Arch 'x64' -Extension 'zip' -Prerelease $true
 )
 
-Assert-SelectedRelease -Selector 'v7.6' -Arch 'x64' -ExpectedTag 'v7.6.10' -ExpectedType 'msi'
-Assert-SelectedRelease -Selector 'v7' -Arch 'x64' -ExpectedTag 'v7.7.0' -ExpectedType 'zip'
-Assert-SelectedRelease -Selector 'v7' -Arch 'arm64' -ExpectedTag 'v7.8.0' -ExpectedType 'zip'
-Assert-SelectedRelease -Selector 'v7.7.0' -Arch 'x64' -ExpectedTag 'v7.7.0' -ExpectedType 'zip'
-Assert-SelectedRelease -Selector 'v7.11.0-preview.1' -Arch 'x64' -ExpectedTag 'v7.11.0-preview.1' -ExpectedType 'zip'
+Assert-SelectedRelease -Selector 'v7.6' -Arch 'x64' -ExpectedTag 'v7.6.10'
+Assert-SelectedRelease -Selector 'v7' -Arch 'x64' -ExpectedTag 'v7.7.0'
+Assert-SelectedRelease -Selector 'v7' -Arch 'arm64' -ExpectedTag 'v7.8.0'
+Assert-SelectedRelease -Selector 'v7.7.0' -Arch 'x64' -ExpectedTag 'v7.7.0'
+Assert-SelectedRelease -Selector 'v7.11.0-preview.1' -Arch 'x64' -ExpectedTag 'v7.11.0-preview.1'
 
 $script:releaseFixture = @(New-TestRelease -Tag 'v7.7.0' -Arch 'x64' -Extension 'zip')
-Assert-SelectedRelease -Selector 'v7.7' -Arch 'x64' -ExpectedTag 'v7.7.0' -ExpectedType 'zip'
+Assert-SelectedRelease -Selector 'v7.7' -Arch 'x64' -ExpectedTag 'v7.7.0'
+
+$missingAssetError = $null
+try
+{
+    $null = Select-Asset -Release $script:releaseFixture[0] -Arch 'arm64'
+}
+catch
+{
+    $missingAssetError = $_.Exception.Message
+}
+if ($missingAssetError -notlike 'Could not find a win-arm64.zip asset*')
+{
+    throw "Expected a missing ZIP asset error, got: $missingAssetError"
+}
 
 $script:releaseFixture = @()
 $missingReleaseError = $null

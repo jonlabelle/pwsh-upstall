@@ -6,11 +6,9 @@
         PowerShell Desktop script to install, upgrade, or uninstall Microsoft PowerShell (Core) on Windows
         using official packages from GitHub Releases. Supports both x86_64 and ARM64 architectures.
 
-        Releases that ship an MSI package (PowerShell 7.6.x and earlier) are installed with the MSI.
-        Starting with PowerShell 7.7, Microsoft no longer publishes MSI packages, so those releases are
-        installed machine-wide from the official ZIP package into the same location the MSI used
-        (%ProgramFiles%\PowerShell\<major>) and added to the machine PATH. An existing MSI installation
-        is removed first so the two do not conflict.
+        Releases are installed machine-wide from the official ZIP package into
+        %ProgramFiles%\PowerShell\<major> and added to the machine PATH.
+        Existing installations not managed by this script must be removed manually first.
 
         IMPORTANT: Run this script from Windows PowerShell (powershell.exe), not PowerShell Core (pwsh.exe),
         to avoid process-in-use errors when upgrading an existing PowerShell Core installation.
@@ -27,11 +25,11 @@
         Prereleases are supported only via explicit exact tag.
 
     .PARAMETER OutDir
-        Save the downloaded MSI or ZIP package to the specified directory.
+        Save the downloaded ZIP package to the specified directory.
         If omitted, uses a temporary directory.
 
     .PARAMETER Keep
-        Retain the downloaded MSI or ZIP package after installation.
+        Retain the downloaded ZIP package after installation.
         By default, the installer is deleted unless -OutDir is specified.
 
     .PARAMETER Force
@@ -41,9 +39,8 @@
         Only check if the installed version is up to date with the latest available release.
 
     .PARAMETER Uninstall
-        Remove PowerShell. ZIP-based installs made by this script are removed from disk and the
-        machine PATH. MSI installs are removed using the MSI uninstall string from the Windows
-        registry; if the cached installer source is missing, the cache is rebuilt and the uninstall retried.
+        Remove a PowerShell installation made by this script from disk and the machine PATH.
+        Installations not managed by this script must be removed manually.
 
     .PARAMETER SkipChecksum
         Skip SHA256 checksum verification (not recommended).
@@ -103,13 +100,11 @@
         The script automatically:
 
         - Detects system architecture (x64 or ARM64)
-        - Downloads the MSI installer (7.6.x and earlier) or ZIP package (7.7+) from GitHub Releases
+        - Downloads the ZIP package from GitHub Releases
         - Verifies SHA256 checksums
-        - Performs silent installation with msiexec, or extracts the ZIP package and updates the machine PATH
+        - Extracts the ZIP package and updates the machine PATH
         - Validates disk space before installation
         - Uses semantic version comparison to detect upgrades
-        - Lets Windows Installer replace the older stable MSI version during MSI upgrades
-        - Removes an existing MSI installation before switching to a ZIP-based install
 
         Default behavior downloads the latest stable release (not preview/RC).
         Prereleases are supported only via explicit exact tag
@@ -252,38 +247,6 @@ function Invoke-PwshUpstallWindows
         return ($Value -replace '^[vV]', '')
     }
 
-    function Get-NormalizedPwshReleaseVersion
-    {
-        param([string]$Value)
-
-        $version = Remove-VersionPrefix -Value $Value
-        if (-not $version)
-        {
-            return $null
-        }
-
-        $fourPartZeroVersion = [regex]::Match($version, '^(\d+\.\d+\.\d+)\.0$')
-        if ($fourPartZeroVersion.Success)
-        {
-            return $fourPartZeroVersion.Groups[1].Value
-        }
-
-        return $version
-    }
-
-    function Get-RegistryViews
-    {
-        if ([Environment]::Is64BitOperatingSystem)
-        {
-            return @(
-                [Microsoft.Win32.RegistryView]::Registry64,
-                [Microsoft.Win32.RegistryView]::Registry32
-            )
-        }
-
-        return @([Microsoft.Win32.RegistryView]::Default)
-    }
-
     Enable-Tls12
     Assert-RunAsAdministrator
 
@@ -413,104 +376,6 @@ function Invoke-PwshUpstallWindows
         }
     }
 
-    function Get-PwshUninstallInfo
-    {
-        param(
-            [int]$Major = 0,
-            [ValidateSet('Any', 'Stable', 'Preview')]
-            [string]$Channel = 'Any',
-            [switch]$WindowsInstallerOnly
-        )
-
-        $uninstallSubKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-
-        foreach ($view in Get-RegistryViews)
-        {
-            $baseKey = $null
-            $uninstallKey = $null
-
-            try
-            {
-                $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
-                $uninstallKey = $baseKey.OpenSubKey($uninstallSubKey)
-                if ($null -eq $uninstallKey) { continue }
-
-                foreach ($subKeyName in $uninstallKey.GetSubKeyNames())
-                {
-                    $itemKey = $null
-
-                    try
-                    {
-                        $itemKey = $uninstallKey.OpenSubKey($subKeyName)
-                        if ($null -eq $itemKey) { continue }
-
-                        $displayName = $itemKey.GetValue('DisplayName')
-                        $displayVersion = $itemKey.GetValue('DisplayVersion')
-                        $uninstallString = $itemKey.GetValue('UninstallString')
-                        $quietUninstallString = $itemKey.GetValue('QuietUninstallString')
-                        $isWindowsInstaller = [int]$itemKey.GetValue('WindowsInstaller', 0) -eq 1
-                        $productCode = if ($isWindowsInstaller -and $subKeyName -match '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$')
-                        {
-                            $subKeyName
-                        }
-                        else
-                        {
-                            $null
-                        }
-                        $isSupportedPwshInstall = $displayName -and $displayName -notmatch 'x86' -and (
-                            $displayName -match '^PowerShell 7' -or
-                            ($displayName -match '^PowerShell\b' -and $displayName -match 'x64|arm64|7')
-                        )
-
-                        if ($isSupportedPwshInstall)
-                        {
-                            if ($Major -gt 0 -and $displayName -notmatch "^PowerShell $Major(?:\D|$)") { continue }
-                            if ($Channel -eq 'Stable' -and $displayName -match 'preview') { continue }
-                            if ($Channel -eq 'Preview' -and $displayName -notmatch 'preview') { continue }
-                            if ($WindowsInstallerOnly -and -not $productCode) { continue }
-
-                            if ($uninstallString -or $quietUninstallString -or $productCode)
-                            {
-                                return [PSCustomObject]@{
-                                    DisplayName = $displayName
-                                    DisplayVersion = $displayVersion
-                                    UninstallString = $uninstallString
-                                    QuietUninstallString = $quietUninstallString
-                                    ProductCode = $productCode
-                                }
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if ($itemKey)
-                        {
-                            $itemKey.Close()
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                Write-Verbose "Failed to inspect uninstall registry view [$view]: $_"
-            }
-            finally
-            {
-                if ($uninstallKey)
-                {
-                    $uninstallKey.Close()
-                }
-
-                if ($baseKey)
-                {
-                    $baseKey.Close()
-                }
-            }
-        }
-
-        return $null
-    }
-
     function Invoke-GitHubApi
     {
         param([Parameter(Mandatory = $true)][string]$Url)
@@ -560,8 +425,7 @@ function Invoke-PwshUpstallWindows
             [string]$Arch
         )
 
-        $suffixes = @("win-$Arch.msi", "win-$Arch.zip")
-        $suffixText = $suffixes -join ' or '
+        $suffix = "win-$Arch.zip"
         $selectorText = $SelectorParts -join '.'
         $releases = Invoke-GitHubApi -Url "$apiBase/releases?per_page=100"
         $matching = @()
@@ -598,8 +462,7 @@ function Invoke-PwshUpstallWindows
             }
 
             $hasAsset = @($release.assets | Where-Object {
-                    $url = $_.browser_download_url
-                    @($suffixes | Where-Object { $url -like "*$_" }).Count -gt 0
+                    $_.browser_download_url -like "*$suffix"
                 }).Count -gt 0
             if (-not $hasAsset)
             {
@@ -614,7 +477,7 @@ function Invoke-PwshUpstallWindows
 
         if (-not $matching)
         {
-            throw "Could not find a stable release matching selector [$selectorText] with a $suffixText asset."
+            throw "Could not find a stable release matching selector [$selectorText] with a $suffix asset."
         }
 
         return ($matching | Sort-Object -Property Version -Descending | Select-Object -First 1).Release
@@ -652,32 +515,15 @@ function Invoke-PwshUpstallWindows
     {
         param(
             $Release,
-            [string]$Arch,
-            # Auto prefers the MSI and falls back to the ZIP package for releases without an MSI (7.7+).
-            [ValidateSet('Auto', 'Msi')]
-            [string]$InstallerType = 'Auto'
+            [string]$Arch
         )
 
-        $installerTypes = if ($InstallerType -eq 'Msi') { @('msi') } else { @('msi', 'zip') }
-        $candidates = @()
-        $suffix = $null
-        $selectedType = $null
-
-        foreach ($type in $installerTypes)
-        {
-            $suffix = "win-$Arch.$type"
-            $candidates = @($Release.assets | Where-Object { $_.browser_download_url -like "*$suffix" })
-            if ($candidates)
-            {
-                $selectedType = $type
-                break
-            }
-        }
+        $suffix = "win-$Arch.zip"
+        $candidates = @($Release.assets | Where-Object { $_.browser_download_url -like "*$suffix" })
 
         if (-not $candidates)
         {
-            $wanted = ($installerTypes | ForEach-Object { "win-$Arch.$_" }) -join ' or '
-            throw "Could not find a $wanted asset in release [$($Release.tag_name)]."
+            throw "Could not find a $suffix asset in release [$($Release.tag_name)]."
         }
 
         $selected = $candidates |
@@ -703,7 +549,6 @@ function Invoke-PwshUpstallWindows
         return [PSCustomObject]@{
             Asset = $selected
             ShaAsset = $shaAsset
-            InstallerType = $selectedType
         }
     }
 
@@ -835,118 +680,6 @@ function Invoke-PwshUpstallWindows
         return $installerPath
     }
 
-    function Save-PwshInstallerForVersion
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            [string]$Version,
-            [Parameter(Mandatory = $true)]
-            [string]$Arch,
-            [Parameter(Mandatory = $true)]
-            [string]$DestinationDirectory,
-            [switch]$SkipVerification
-        )
-
-        $release = Get-Release -TagName $Version -Arch $Arch
-        $assetInfo = Select-Asset -Release $release -Arch $Arch -InstallerType Msi
-
-        return Save-VerifiedAsset `
-            -Asset $assetInfo.Asset `
-            -ShaAsset $assetInfo.ShaAsset `
-            -DestinationDirectory $DestinationDirectory `
-            -SkipVerification:$SkipVerification
-    }
-
-    function Invoke-MsiExec
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            [string]$Arguments,
-            [Parameter(Mandatory = $true)]
-            [string]$LogPath
-        )
-
-        Remove-Item -Force $LogPath -ErrorAction SilentlyContinue
-        $loggedArguments = "$Arguments /L*v `"$LogPath`""
-        Write-Verbose "Running: msiexec.exe $loggedArguments"
-        return Start-Process -FilePath 'msiexec.exe' -ArgumentList $loggedArguments -Wait -PassThru
-    }
-
-    function Test-MsiSuccessExitCode
-    {
-        param([int]$ExitCode)
-        return $ExitCode -in @(0, 1641, 3010)
-    }
-
-    function Test-MsiLogForMissingSource
-    {
-        param([string]$LogPath)
-
-        if (-not (Test-Path $LogPath))
-        {
-            return $false
-        }
-
-        return [bool](Select-String -Path $LogPath -Pattern 'System Error 1612|actual error code 1612|ERROR_INSTALL_SOURCE_ABSENT' -Quiet)
-    }
-
-    function Show-MsiFailureDetails
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            [int]$ExitCode,
-            [Parameter(Mandatory = $true)]
-            [string]$LogPath
-        )
-
-        Write-Error -Message "MSI operation failed with exit code: $ExitCode" -ErrorAction Continue
-        if (Test-Path $LogPath)
-        {
-            $failureLines = @(Select-String -Path $LogPath -Pattern '(?i)(?:-- Error \d+\.|^Error \d+\.|returned actual error code|Action ended .* Return value 3\.)' |
-                Select-Object -Last 8 |
-                ForEach-Object { $_.Line.Trim() })
-
-            foreach ($line in $failureLines)
-            {
-                Write-Warn "  $line"
-            }
-
-            Write-Warn "MSI log: $LogPath"
-        }
-    }
-
-    function Repair-PwshWindowsInstallerCache
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            [string]$Version,
-            [Parameter(Mandatory = $true)]
-            [string]$Arch,
-            [Parameter(Mandatory = $true)]
-            [string]$DownloadDirectory,
-            [switch]$SkipVerification
-        )
-
-        Write-Info "Downloading PowerShell $Version to rebuild the installer cache..."
-        $installerPath = Save-PwshInstallerForVersion `
-            -Version $Version `
-            -Arch $Arch `
-            -DestinationDirectory $DownloadDirectory `
-            -SkipVerification:$SkipVerification
-
-        $safeVersion = $Version -replace '[^0-9A-Za-z.-]', '_'
-        $repairLogPath = Join-Path -Path $env:TEMP -ChildPath "pwsh-upstall-$safeVersion-recache.log"
-        $repairArgs = "/i `"$installerPath`" REINSTALL=ALL REINSTALLMODE=vomus /qn /norestart"
-
-        Write-Info "Rebuilding the PowerShell $Version Windows Installer cache..."
-        $repairProc = Invoke-MsiExec -Arguments $repairArgs -LogPath $repairLogPath
-
-        return [PSCustomObject]@{
-            ExitCode = $repairProc.ExitCode
-            LogPath = $repairLogPath
-        }
-    }
-
     function Get-InstalledPwshVersion
     {
         try
@@ -957,24 +690,6 @@ function Invoke-PwshUpstallWindows
             }
         }
         catch { }
-        return $null
-    }
-
-    function Get-PwshMsiCacheRepairVersion
-    {
-        param($Info)
-
-        $installedVersion = Get-NormalizedPwshReleaseVersion -Value (Get-InstalledPwshVersion)
-        if ($installedVersion)
-        {
-            return $installedVersion
-        }
-
-        if ($Info -and $Info.DisplayVersion)
-        {
-            return Get-NormalizedPwshReleaseVersion -Value ([string]$Info.DisplayVersion)
-        }
-
         return $null
     }
 
@@ -998,130 +713,6 @@ function Invoke-PwshUpstallWindows
                 Write-Warn "  $dir"
             }
             Write-Info 'To remove them, run: Remove-Item -Recurse -Force ~\Documents\PowerShell, $env:LOCALAPPDATA\Microsoft\PowerShell, $env:APPDATA\Microsoft\PowerShell'
-        }
-    }
-
-    function Get-PwshUninstallCommand
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            $Info
-        )
-
-        $commandLine = if ($Info.QuietUninstallString)
-        {
-            [string]$Info.QuietUninstallString
-        }
-        else
-        {
-            [string]$Info.UninstallString
-        }
-
-        $exe = $null
-        $uninstallArgs = $null
-
-        if ($commandLine -match '^\s*"([^"]+\.exe)"(?:\s+(.*))?\s*$')
-        {
-            $exe = $matches[1]
-            $uninstallArgs = $matches[2]
-        }
-        elseif ($commandLine -match '^\s*(\S+\.exe)(?:\s+(.*))?\s*$')
-        {
-            $exe = $matches[1]
-            $uninstallArgs = $matches[2]
-        }
-        elseif ($Info.ProductCode)
-        {
-            $exe = 'msiexec.exe'
-        }
-        else
-        {
-            throw "Could not parse uninstall command: $commandLine"
-        }
-
-        if ($exe -match '(?i)(?:^|[\\/])msiexec\.exe$')
-        {
-            $exe = 'msiexec.exe'
-
-            if ($Info.ProductCode)
-            {
-                $uninstallArgs = "/x $($Info.ProductCode)"
-            }
-            elseif ($uninstallArgs -match '(?i)^\s*/(?:i|package)(?=\s*[\{"])')
-            {
-                $uninstallArgs = $uninstallArgs -replace '(?i)^\s*/(?:i|package)', '/x'
-            }
-
-            if ($uninstallArgs -notmatch '(?i)(?:^|\s)/(?:x|uninstall)(?=\s*[\{"])')
-            {
-                throw "MSI uninstall command does not identify a product to remove: $commandLine"
-            }
-
-            if ($uninstallArgs -notmatch '(?i)(?:^|\s)/(?:quiet|q[nbrf]?)(?:\s|$)')
-            {
-                $uninstallArgs += ' /qn'
-            }
-
-            if ($uninstallArgs -notmatch '(?i)(?:^|\s)/norestart(?:\s|$)')
-            {
-                $uninstallArgs += ' /norestart'
-            }
-        }
-
-        return [PSCustomObject]@{
-            FilePath = $exe
-            ArgumentList = $uninstallArgs
-        }
-    }
-
-    function Invoke-PwshUninstallCommand
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            $Info,
-            [string]$LogPath,
-            [switch]$SkipUserDirNotice
-        )
-
-        $command = Get-PwshUninstallCommand -Info $Info
-        Write-Verbose "Running uninstall command: $($command.FilePath) $($command.ArgumentList)"
-
-        $proc = if ($command.FilePath -eq 'msiexec.exe' -and $LogPath)
-        {
-            Invoke-MsiExec -Arguments $command.ArgumentList -LogPath $LogPath
-        }
-        else
-        {
-            Start-Process -FilePath $command.FilePath -ArgumentList $command.ArgumentList -Wait -PassThru
-        }
-
-        if (-not (Test-MsiSuccessExitCode -ExitCode $proc.ExitCode))
-        {
-            $message = if ($proc.ExitCode -eq 1612)
-            {
-                'Uninstall failed with exit code 1612: the cached Windows Installer source is unavailable.'
-            }
-            else
-            {
-                "Uninstall failed with exit code: $($proc.ExitCode)"
-            }
-
-            $exception = New-Object System.InvalidOperationException($message)
-            $exception.Data['ExitCode'] = $proc.ExitCode
-            $exception.Data['LogPath'] = $LogPath
-            $exception.Data['FilePath'] = $command.FilePath
-            $exception.Data['ArgumentList'] = $command.ArgumentList
-            throw $exception
-        }
-
-        if ($proc.ExitCode -in @(1641, 3010))
-        {
-            Write-Warn "PowerShell was uninstalled successfully; Windows Installer requested a reboot (exit code $($proc.ExitCode))."
-        }
-
-        if (-not $SkipUserDirNotice)
-        {
-            Show-RemainingPwshUserDirs
         }
     }
 
@@ -1160,7 +751,6 @@ function Invoke-PwshUpstallWindows
             throw "Could not determine the install directory for PowerShell version [$Version]."
         }
 
-        # Mirror the MSI layout: stable releases use <major>, prereleases use <major>-preview.
         $name = $versionMatch.Groups[1].Value
         if ($versionMatch.Groups[2].Success)
         {
@@ -1181,111 +771,36 @@ function Invoke-PwshUpstallWindows
     function Get-PwshZipInstallRecord
     {
         $records = @()
-        $baseKey = $null
-        $rootKey = $null
-
-        try
+        $powerShellRoot = Join-Path -Path (Get-ProgramFilesDirectory) -ChildPath 'PowerShell'
+        if (Test-Path -LiteralPath $powerShellRoot -PathType Container)
         {
-            $baseKey = Open-LocalMachineRegistryKey
-            $rootKey = $baseKey.OpenSubKey($script:PwshUpstallZipInstallsSubKey)
-            if ($rootKey)
+            foreach ($directory in Get-ChildItem -LiteralPath $powerShellRoot -Directory)
             {
-                foreach ($name in $rootKey.GetSubKeyNames())
+                if ($directory.Name -notmatch '^\d+(-preview)?$' -or
+                    ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint))
                 {
-                    $itemKey = $rootKey.OpenSubKey($name)
-                    if ($null -eq $itemKey) { continue }
+                    continue
+                }
 
-                    try
-                    {
-                        $installLocation = [string]$itemKey.GetValue('InstallLocation')
-                        if ($installLocation)
-                        {
-                            $records += [PSCustomObject]@{
-                                Name = $name
-                                InstallLocation = $installLocation
-                                Version = [string]$itemKey.GetValue('Version')
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        $itemKey.Close()
-                    }
+                $markerPath = Join-Path -Path $directory.FullName -ChildPath $script:PwshUpstallMarkerName
+                if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
+
+                $version = ([string](Get-Content -LiteralPath $markerPath -Raw)).Trim()
+                if ($version -notmatch '^\d+\.\d+\.\d+(-.+)?$' -or
+                    (Get-PwshInstallDirectoryName -Version $version) -ine $directory.Name)
+                {
+                    throw "Invalid PowerShell install marker: $markerPath"
+                }
+
+                $records += [PSCustomObject]@{
+                    Name = $directory.Name
+                    InstallLocation = (Join-Path -Path $powerShellRoot -ChildPath $directory.Name)
+                    Version = $version
                 }
             }
         }
-        catch
-        {
-            Write-Verbose "Failed to read pwsh-upstall ZIP install records: $_"
-        }
-        finally
-        {
-            if ($rootKey) { $rootKey.Close() }
-            if ($baseKey) { $baseKey.Close() }
-        }
 
-        # Prefer stable installs over preview installs.
         return @($records | Sort-Object -Property @{ Expression = { $_.Name -match 'preview' } }, Name)
-    }
-
-    function Set-PwshZipInstallRecord
-    {
-        param(
-            [Parameter(Mandatory = $true)][string]$InstallDirectory,
-            [Parameter(Mandatory = $true)][string]$Version,
-            [Parameter(Mandatory = $true)][string]$Arch
-        )
-
-        $name = Split-Path -Path $InstallDirectory -Leaf
-        $baseKey = $null
-        $itemKey = $null
-
-        try
-        {
-            $baseKey = Open-LocalMachineRegistryKey
-            $itemKey = $baseKey.CreateSubKey("$script:PwshUpstallZipInstallsSubKey\$name")
-            $itemKey.SetValue('InstallLocation', $InstallDirectory)
-            $itemKey.SetValue('Version', $Version)
-            $itemKey.SetValue('Arch', $Arch)
-        }
-        finally
-        {
-            if ($itemKey) { $itemKey.Close() }
-            if ($baseKey) { $baseKey.Close() }
-        }
-    }
-
-    function Remove-PwshZipInstallRecord
-    {
-        param([Parameter(Mandatory = $true)][string]$Name)
-
-        $baseKey = $null
-        $rootKey = $null
-
-        try
-        {
-            $baseKey = Open-LocalMachineRegistryKey
-            $rootKey = $baseKey.OpenSubKey($script:PwshUpstallZipInstallsSubKey, $true)
-            if ($null -eq $rootKey)
-            {
-                return
-            }
-
-            $rootKey.DeleteSubKeyTree($Name, $false)
-            $remaining = $rootKey.SubKeyCount
-            $rootKey.Close()
-            $rootKey = $null
-
-            if ($remaining -eq 0)
-            {
-                $baseKey.DeleteSubKeyTree((Split-Path -Path $script:PwshUpstallZipInstallsSubKey -Parent), $false)
-            }
-        }
-        finally
-        {
-            if ($rootKey) { $rootKey.Close() }
-            if ($baseKey) { $baseKey.Close() }
-        }
     }
 
     function Send-EnvironmentChangeNotification
@@ -1396,8 +911,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         param(
             [Parameter(Mandatory = $true)][string]$ZipPath,
             [Parameter(Mandatory = $true)][string]$InstallDirectory,
-            [Parameter(Mandatory = $true)][string]$Version,
-            [Parameter(Mandatory = $true)][string]$Arch
+            [Parameter(Mandatory = $true)][string]$Version
         )
 
         $stagingDirectory = "$InstallDirectory.pwsh-upstall-new"
@@ -1421,6 +935,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction SilentlyContinue
             throw "The package [$ZipPath] does not contain pwsh.exe."
         }
+
+        Set-Content -LiteralPath (Join-Path -Path $stagingDirectory -ChildPath $script:PwshUpstallMarkerName) -Value $Version -Encoding UTF8
 
         # Swap directories so a failed install leaves the previous files in place.
         $hadExisting = Test-Path -LiteralPath $InstallDirectory
@@ -1461,15 +977,13 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
 
         Update-MachinePathEntry -Directory $InstallDirectory
-        Set-PwshZipInstallRecord -InstallDirectory $InstallDirectory -Version $Version -Arch $Arch
     }
 
     function Uninstall-PwshZipInstall
     {
         param(
             [Parameter(Mandatory = $true)]
-            $Record,
-            [switch]$SkipUserDirNotice
+            $Record
         )
 
         Assert-NoProcessRunningFromDirectory -Directory $Record.InstallLocation
@@ -1480,180 +994,11 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
 
         Update-MachinePathEntry -Directory $Record.InstallLocation -Remove
-        Remove-PwshZipInstallRecord -Name $Record.Name
 
-        if (-not $SkipUserDirNotice)
-        {
-            Show-RemainingPwshUserDirs
-        }
+        Show-RemainingPwshUserDirs
     }
 
-    function Uninstall-PwshMsiInstall
-    {
-        param(
-            [Parameter(Mandatory = $true)]
-            $Info,
-            [switch]$SkipUserDirNotice
-        )
-
-        $repairResult = $null
-        $uninstallCommand = Get-PwshUninstallCommand -Info $Info
-        $isMsiUninstall = $uninstallCommand.FilePath -eq 'msiexec.exe'
-        $logVersion = if ($Info.DisplayVersion)
-        {
-            Get-NormalizedPwshReleaseVersion -Value ([string]$Info.DisplayVersion)
-        }
-        else
-        {
-            'installed'
-        }
-        if (-not $logVersion)
-        {
-            $logVersion = 'installed'
-        }
-        $safeLogVersion = $logVersion -replace '[^0-9A-Za-z.-]', '_'
-        $uninstallLogPath = if ($isMsiUninstall)
-        {
-            Join-Path -Path $env:TEMP -ChildPath "pwsh-upstall-$safeLogVersion-uninstall.log"
-        }
-        else
-        {
-            $null
-        }
-
-        if ($PSCmdlet.ShouldProcess($Info.DisplayName, "Uninstall via $($uninstallCommand.FilePath) $($uninstallCommand.ArgumentList)"))
-        {
-            try
-            {
-                Invoke-PwshUninstallCommand -Info $Info -LogPath $uninstallLogPath -SkipUserDirNotice:$SkipUserDirNotice
-                if ($uninstallLogPath)
-                {
-                    Remove-Item -Force $uninstallLogPath -ErrorAction SilentlyContinue
-                }
-            }
-            catch
-            {
-                $exitCode = $_.Exception.Data['ExitCode']
-                $failedLogPath = [string]$_.Exception.Data['LogPath']
-                $isMsiFailure = [string]$_.Exception.Data['FilePath'] -eq 'msiexec.exe'
-                $missingSource = $isMsiFailure -and (
-                    $exitCode -eq 1612 -or
-                    ($failedLogPath -and (Test-MsiLogForMissingSource -LogPath $failedLogPath))
-                )
-
-                if (-not $missingSource)
-                {
-                    if ($isMsiFailure -and $null -ne $exitCode -and $failedLogPath)
-                    {
-                        Show-MsiFailureDetails -ExitCode $exitCode -LogPath $failedLogPath
-                        exit $exitCode
-                    }
-
-                    if ($failedLogPath)
-                    {
-                        Write-Warn "Original uninstall log: $failedLogPath"
-                    }
-                    if ($repairResult -and $repairResult.LogPath)
-                    {
-                        Write-Warn "Installer cache repair log: $($repairResult.LogPath)"
-                    }
-                    Write-Error $_
-                    exit 1
-                }
-
-                $repairVersion = Get-PwshMsiCacheRepairVersion -Info $Info
-                if (-not $repairVersion)
-                {
-                    Write-Error -Message 'Uninstall failed with error 1612 and the installed PowerShell version could not be determined for cache repair.' -ErrorAction Continue
-                    if ($failedLogPath)
-                    {
-                        Write-Warn "Original uninstall log: $failedLogPath"
-                    }
-                    exit $exitCode
-                }
-
-                Write-Warn "The Windows Installer cache for PowerShell $repairVersion is missing (error 1612)."
-                Write-Info 'Checking network connectivity...'
-                if (-not (Test-NetworkConnectivity))
-                {
-                    exit 1
-                }
-
-                if (-not (Test-DiskSpace -Path $env:ProgramFiles -RequiredMB 500))
-                {
-                    exit 1
-                }
-
-                $repairDlDir = if ($OutDir)
-                {
-                    $OutDir
-                }
-                else
-                {
-                    Join-Path -Path $env:TEMP -ChildPath ('pwsh-upstall-' + [guid]::NewGuid())
-                }
-
-                if (-not $PSCmdlet.ShouldProcess($repairDlDir, 'Create download directory for installer cache repair'))
-                {
-                    return
-                }
-
-                New-Item -ItemType Directory -Force -Path $repairDlDir | Out-Null
-
-                try
-                {
-                    $repairResult = Repair-PwshWindowsInstallerCache `
-                        -Version $repairVersion `
-                        -Arch $arch `
-                        -DownloadDirectory $repairDlDir `
-                        -SkipVerification:$SkipChecksum
-
-                    if (-not (Test-MsiSuccessExitCode -ExitCode $repairResult.ExitCode))
-                    {
-                        Show-MsiFailureDetails -ExitCode $repairResult.ExitCode -LogPath $repairResult.LogPath
-                        if ($failedLogPath)
-                        {
-                            Write-Warn "Original uninstall log: $failedLogPath"
-                        }
-                        exit $repairResult.ExitCode
-                    }
-
-                    $safeRepairVersion = $repairVersion -replace '[^0-9A-Za-z.-]', '_'
-                    $retryLogPath = Join-Path -Path $env:TEMP -ChildPath "pwsh-upstall-$safeRepairVersion-uninstall-retry.log"
-                    Write-Info 'Installer cache rebuilt; retrying PowerShell uninstall...'
-                    Invoke-PwshUninstallCommand -Info $Info -LogPath $retryLogPath -SkipUserDirNotice:$SkipUserDirNotice
-                    Remove-Item -Force $failedLogPath, $repairResult.LogPath, $retryLogPath -ErrorAction SilentlyContinue
-                }
-                catch
-                {
-                    $retryExitCode = $_.Exception.Data['ExitCode']
-                    $retryLogPath = [string]$_.Exception.Data['LogPath']
-                    if ($null -ne $retryExitCode -and $retryLogPath)
-                    {
-                        Show-MsiFailureDetails -ExitCode $retryExitCode -LogPath $retryLogPath
-                        if ($failedLogPath)
-                        {
-                            Write-Warn "Original uninstall log: $failedLogPath"
-                        }
-                        Write-Warn "Installer cache repair log: $($repairResult.LogPath)"
-                        exit $retryExitCode
-                    }
-
-                    Write-Error $_
-                    exit 1
-                }
-                finally
-                {
-                    if (-not $Keep -and -not $OutDir)
-                    {
-                        Remove-Item -Recurse -Force $repairDlDir -ErrorAction SilentlyContinue
-                    }
-                }
-            }
-        }
-    }
-
-    $script:PwshUpstallZipInstallsSubKey = 'SOFTWARE\pwsh-upstall\ZipInstalls'
+    $script:PwshUpstallMarkerName = '.pwsh-upstall'
 
     $arch = Get-OsArch
     Write-Verbose "Detected architecture: $arch"
@@ -1744,14 +1089,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             return
         }
 
-        $info = Get-PwshUninstallInfo
-        if (-not $info -or -not $info.DisplayName -or (-not $info.UninstallString -and -not $info.QuietUninstallString -and -not $info.ProductCode))
-        {
-            Write-Warn 'No PowerShell install found via pwsh-upstall ZIP install records or MSI uninstall entries.'
-            return
-        }
-        Write-Info "Found PowerShell install: $($info.DisplayName)"
-        Uninstall-PwshMsiInstall -Info $info
+        Write-Warn 'No PowerShell install managed by this script was found. Other installations must be removed manually.'
         return
     }
 
@@ -1765,7 +1103,6 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     $assetInfo = Select-Asset -Release $release -Arch $arch
     $asset = $assetInfo.Asset
     $shaAsset = $assetInfo.ShaAsset
-    $installerType = $assetInfo.InstallerType
     $releaseTag = $release.tag_name
     $targetVersion = Remove-VersionPrefix -Value $releaseTag
 
@@ -1773,22 +1110,12 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     Write-Info "Selected installer: $($asset.name)"
     Write-Info "Download URL: $($asset.browser_download_url)"
 
-    # Installs that would occupy the same %ProgramFiles%\PowerShell\<major>[-preview] directory.
+    $zipInstallDirectory = Get-PwshZipInstallDirectory -Version $targetVersion
     $targetDirectoryName = Get-PwshInstallDirectoryName -Version $targetVersion
-    $targetMajor = [int]($targetDirectoryName -replace '\D.*$', '')
-    $targetChannel = if ($targetDirectoryName -match 'preview') { 'Preview' } else { 'Stable' }
-    $zipInstallDirectory = $null
-    $conflictingMsiInfo = $null
-    $conflictingZipRecord = $null
-
-    if ($installerType -eq 'zip')
+    $zipRecord = @(Get-PwshZipInstallRecord | Where-Object { $_.Name -ieq $targetDirectoryName }) | Select-Object -First 1
+    if ((Test-Path -LiteralPath $zipInstallDirectory) -and -not $zipRecord)
     {
-        $zipInstallDirectory = Get-PwshZipInstallDirectory -Version $targetVersion
-        $conflictingMsiInfo = Get-PwshUninstallInfo -Major $targetMajor -Channel $targetChannel -WindowsInstallerOnly
-    }
-    else
-    {
-        $conflictingZipRecord = @(Get-PwshZipInstallRecord | Where-Object { $_.Name -ieq $targetDirectoryName }) | Select-Object -First 1
+        throw "The install directory [$zipInstallDirectory] is not managed by this script. Remove the existing installation manually before installing."
     }
 
     $installed = Get-InstalledPwshVersion
@@ -1836,30 +1163,11 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         {
             Write-Host '  Would verify  : SHA256 checksum'
         }
-        if ($installerType -eq 'zip')
+        Write-Host "  Would extract : <downloaded-zip> to $zipInstallDirectory"
+        Write-Host "  Would add     : $zipInstallDirectory to the machine PATH"
+        if ($upgradeFromVersion)
         {
-            if ($conflictingMsiInfo)
-            {
-                Write-Host "  Would remove  : $($conflictingMsiInfo.DisplayName) (MSI) before installing"
-            }
-            Write-Host "  Would extract : <downloaded-zip> to $zipInstallDirectory"
-            Write-Host "  Would add     : $zipInstallDirectory to the machine PATH"
-            if ($upgradeFromVersion)
-            {
-                Write-Host "  Would upgrade : $upgradeFromVersion to $targetVersion"
-            }
-        }
-        else
-        {
-            if ($conflictingZipRecord)
-            {
-                Write-Host "  Would remove  : ZIP install at $($conflictingZipRecord.InstallLocation) before installing"
-            }
-            Write-Host '  Would run     : msiexec.exe /i <downloaded-msi> /qn /norestart'
-            if ($upgradeFromVersion)
-            {
-                Write-Host "  Would upgrade : $upgradeFromVersion to $targetVersion in place via Windows Installer"
-            }
+            Write-Host "  Would upgrade : $upgradeFromVersion to $targetVersion"
         }
         return
     }
@@ -1880,100 +1188,17 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     {
         if ($upgradeFromVersion)
         {
-            $upgradeMethod = if ($installerType -eq 'zip') { 'from the ZIP package' } else { 'in place via Windows Installer' }
-            Write-Info "Upgrading PowerShell $upgradeFromVersion to $targetVersion $upgradeMethod..."
+            Write-Info "Upgrading PowerShell $upgradeFromVersion to $targetVersion from the ZIP package..."
         }
 
         $installerPath = Save-VerifiedAsset -Asset $asset -ShaAsset $shaAsset -DestinationDirectory $dlDir -SkipVerification:$SkipChecksum
 
-        if ($installerType -eq 'zip')
+        if ($PSCmdlet.ShouldProcess($zipInstallDirectory, "Install/upgrade PowerShell $targetVersion from $($asset.name)"))
         {
-            if ($PSCmdlet.ShouldProcess($zipInstallDirectory, "Install/upgrade PowerShell $targetVersion from $($asset.name)"))
-            {
-                Assert-NoProcessRunningFromDirectory -Directory $zipInstallDirectory
-
-                if ($conflictingMsiInfo)
-                {
-                    Write-Info "Removing $($conflictingMsiInfo.DisplayName) (MSI) before installing PowerShell $targetVersion from the ZIP package..."
-                    Uninstall-PwshMsiInstall -Info $conflictingMsiInfo -SkipUserDirNotice
-                    if (Get-PwshUninstallInfo -Major $targetMajor -Channel $targetChannel -WindowsInstallerOnly)
-                    {
-                        throw "$($conflictingMsiInfo.DisplayName) is still installed; it must be removed before PowerShell $targetVersion can be installed from the ZIP package."
-                    }
-                }
-
-                Install-PwshZipPackage -ZipPath $installerPath -InstallDirectory $zipInstallDirectory -Version $targetVersion -Arch $arch
-                Write-Success "PowerShell $targetVersion installed successfully to $zipInstallDirectory"
-                Write-Info 'Open a new terminal session to pick up the updated machine PATH.'
-            }
-        }
-        else
-        {
-            if ($conflictingZipRecord -and $PSCmdlet.ShouldProcess($conflictingZipRecord.InstallLocation, "Remove ZIP-based PowerShell $($conflictingZipRecord.Version) before installing the MSI"))
-            {
-                Write-Info "Removing ZIP-based PowerShell $($conflictingZipRecord.Version) from $($conflictingZipRecord.InstallLocation) before installing the MSI..."
-                Uninstall-PwshZipInstall -Record $conflictingZipRecord -SkipUserDirNotice
-            }
-
-
-            $msiArgs = "/i `"$installerPath`" /qn /norestart"
-            $safeTargetVersion = $targetVersion -replace '[^0-9A-Za-z.-]', '_'
-            $installLogPath = Join-Path -Path $env:TEMP -ChildPath "pwsh-upstall-$safeTargetVersion-install.log"
-
-            if ($PSCmdlet.ShouldProcess("msiexec.exe $msiArgs", "Install/upgrade PowerShell $targetVersion"))
-            {
-                $proc = Invoke-MsiExec -Arguments $msiArgs -LogPath $installLogPath
-
-                if (-not (Test-MsiSuccessExitCode -ExitCode $proc.ExitCode) -and
-                    $upgradeFromVersion -and
-                    $proc.ExitCode -eq 1603 -and
-                    (Test-MsiLogForMissingSource -LogPath $installLogPath))
-                {
-                    Write-Warn "The Windows Installer cache for PowerShell $upgradeFromVersion is missing (error 1612)."
-                    $repairResult = Repair-PwshWindowsInstallerCache `
-                        -Version $upgradeFromVersion `
-                        -Arch $arch `
-                        -DownloadDirectory $dlDir `
-                        -SkipVerification:$SkipChecksum
-
-                    if (-not (Test-MsiSuccessExitCode -ExitCode $repairResult.ExitCode))
-                    {
-                        Show-MsiFailureDetails -ExitCode $repairResult.ExitCode -LogPath $repairResult.LogPath
-                        Write-Warn "Original upgrade log: $installLogPath"
-                        exit $repairResult.ExitCode
-                    }
-
-                    $retryLogPath = Join-Path -Path $env:TEMP -ChildPath "pwsh-upstall-$safeTargetVersion-install-retry.log"
-                    Write-Info "Installer cache rebuilt; retrying PowerShell $targetVersion..."
-                    $proc = Invoke-MsiExec -Arguments $msiArgs -LogPath $retryLogPath
-                    if (Test-MsiSuccessExitCode -ExitCode $proc.ExitCode)
-                    {
-                        Remove-Item -Force $installLogPath, $repairResult.LogPath, $retryLogPath -ErrorAction SilentlyContinue
-                    }
-                    else
-                    {
-                        Show-MsiFailureDetails -ExitCode $proc.ExitCode -LogPath $retryLogPath
-                        Write-Warn "Original upgrade log: $installLogPath"
-                        Write-Warn "Installer cache repair log: $($repairResult.LogPath)"
-                        exit $proc.ExitCode
-                    }
-                }
-                elseif (-not (Test-MsiSuccessExitCode -ExitCode $proc.ExitCode))
-                {
-                    Show-MsiFailureDetails -ExitCode $proc.ExitCode -LogPath $installLogPath
-                    exit $proc.ExitCode
-                }
-
-                Remove-Item -Force $installLogPath -ErrorAction SilentlyContinue
-                if ($proc.ExitCode -in @(1641, 3010))
-                {
-                    Write-Warn "PowerShell $targetVersion installed successfully; Windows Installer requested a reboot (exit code $($proc.ExitCode))."
-                }
-                else
-                {
-                    Write-Success "PowerShell $targetVersion installed successfully"
-                }
-            }
+            Assert-NoProcessRunningFromDirectory -Directory $zipInstallDirectory
+            Install-PwshZipPackage -ZipPath $installerPath -InstallDirectory $zipInstallDirectory -Version $targetVersion
+            Write-Success "PowerShell $targetVersion installed successfully to $zipInstallDirectory"
+            Write-Info 'Open a new terminal session to pick up the updated machine PATH.'
         }
     }
     finally
