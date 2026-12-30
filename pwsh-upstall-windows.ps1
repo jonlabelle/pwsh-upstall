@@ -7,8 +7,10 @@
         using official packages from GitHub Releases. Supports both x86_64 and ARM64 architectures.
 
         Releases are installed machine-wide from the official ZIP package into
-        %ProgramFiles%\PowerShell\<major> and added to the machine PATH.
-        Existing installations not managed by this script must be removed manually first.
+        %ProgramFiles%\PowerShell\<major> (or <major>-preview) and added to the machine PATH.
+        Only the selected version is kept. Other installations managed by this script are
+        removed from disk and the machine PATH once the selected version is installed.
+        Unmanaged installations are left alone and must be removed manually if they occupy the target directory.
 
         IMPORTANT: Run this script from Windows PowerShell (powershell.exe), not PowerShell Core (pwsh.exe),
         to avoid process-in-use errors when upgrading an existing PowerShell Core installation.
@@ -975,11 +977,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
         if ($hadExisting)
         {
-            Remove-Item -LiteralPath $backupDirectory -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $backupDirectory)
-            {
-                Write-Warn "Could not fully remove previous PowerShell files: $backupDirectory"
-            }
+            Remove-Item -LiteralPath $backupDirectory -Recurse -Force -ErrorAction Stop
         }
 
         Update-MachinePathEntry -Directory $InstallDirectory
@@ -989,19 +987,27 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     {
         param(
             [Parameter(Mandatory = $true)]
-            $Record
+            [AllowEmptyCollection()]
+            [object[]]$Records
         )
 
-        Assert-NoProcessRunningFromDirectory -Directory $Record.InstallLocation
-
-        if (Test-Path -LiteralPath $Record.InstallLocation)
+        foreach ($record in $Records)
         {
-            Remove-Item -LiteralPath $Record.InstallLocation -Recurse -Force
+            if ($WhatIfPreference)
+            {
+                Write-Info "  Would remove  : PowerShell $($record.Version) at $($record.InstallLocation) and its machine PATH entry"
+                continue
+            }
+
+            Assert-NoProcessRunningFromDirectory -Directory $record.InstallLocation
+            Write-Info "Removing PowerShell $($record.Version) from $($record.InstallLocation)..."
+            if (Test-Path -LiteralPath $record.InstallLocation)
+            {
+                Remove-Item -LiteralPath $record.InstallLocation -Recurse -Force
+            }
+
+            Update-MachinePathEntry -Directory $record.InstallLocation -Remove
         }
-
-        Update-MachinePathEntry -Directory $Record.InstallLocation -Remove
-
-        Show-RemainingPwshUserDirs
     }
 
     $script:PwshUpstallMarkerName = '.pwsh-upstall'
@@ -1083,7 +1089,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             {
                 try
                 {
-                    Uninstall-PwshZipInstall -Record $zipRecord
+                    Uninstall-PwshZipInstall -Records $zipRecord
+                    Show-RemainingPwshUserDirs
                 }
                 catch
                 {
@@ -1118,7 +1125,9 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
     $zipInstallDirectory = Get-PwshZipInstallDirectory -Version $targetVersion
     $targetDirectoryName = Get-PwshInstallDirectoryName -Version $targetVersion
-    $zipRecord = @(Get-PwshZipInstallRecord | Where-Object { $_.Name -ieq $targetDirectoryName }) | Select-Object -First 1
+    $zipRecords = @(Get-PwshZipInstallRecord)
+    $zipRecord = $zipRecords | Where-Object { $_.Name -ieq $targetDirectoryName } | Select-Object -First 1
+    $previousRecords = @($zipRecords | Where-Object { $_.Name -ine $targetDirectoryName })
     if ((Test-Path -LiteralPath $zipInstallDirectory) -and -not $zipRecord)
     {
         throw "The install directory [$zipInstallDirectory] is not managed by this script. Remove the existing installation manually before installing."
@@ -1137,13 +1146,31 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
     }
 
-    if (-not $Force)
+    $skipInstall = -not $Force -and $installed -and $versionComparison -eq 0
+    if ($skipInstall -and $zipRecords)
     {
-        if ($installed -and $targetVersion -and $versionComparison -eq 0)
+        # A matching version on PATH could belong to an unrelated installation.
+        $skipInstall = $zipRecord -and $zipRecord.Version -eq $targetVersion -and
+            (Test-Path -LiteralPath (Join-Path -Path $zipInstallDirectory -ChildPath 'pwsh.exe') -PathType Leaf)
+    }
+
+    if (-not $WhatIfPreference)
+    {
+        foreach ($record in $previousRecords)
         {
-            Write-Warn "PowerShell $installed is already installed; use -Force to reinstall."
-            return
+            if (-not $PSCmdlet.ShouldProcess($record.InstallLocation, "Remove previous PowerShell $($record.Version) installation and machine PATH entry"))
+            {
+                return
+            }
+            Assert-NoProcessRunningFromDirectory -Directory $record.InstallLocation
         }
+    }
+
+    if ($skipInstall)
+    {
+        Write-Warn "PowerShell $installed is already installed; use -Force to reinstall."
+        Uninstall-PwshZipInstall -Records $previousRecords
+        return
     }
 
     $dlDir = if ($OutDir)
@@ -1175,6 +1202,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         {
             Write-Host "  Would upgrade : $upgradeFromVersion to $targetVersion"
         }
+        Uninstall-PwshZipInstall -Records $previousRecords
         return
     }
 
@@ -1203,6 +1231,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         {
             Assert-NoProcessRunningFromDirectory -Directory $zipInstallDirectory
             Install-PwshZipPackage -ZipPath $installerPath -InstallDirectory $zipInstallDirectory -Version $targetVersion
+            Uninstall-PwshZipInstall -Records $previousRecords
             Write-Success "PowerShell $targetVersion installed successfully to $zipInstallDirectory"
             Write-Info 'Open a new terminal session to pick up the updated machine PATH.'
         }

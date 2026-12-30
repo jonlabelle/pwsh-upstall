@@ -10,7 +10,7 @@ Install, update, check, or uninstall PowerShell Core on Windows, macOS, and Linu
 | macOS    | [`pwsh-upstall-macos.sh`](./pwsh-upstall-macos.sh)       | Apple Silicon and Intel        |
 | Linux    | [`pwsh-upstall-linux.sh`](./pwsh-upstall-linux.sh)       | x64/arm64, glibc/musl (Alpine) |
 
-> macOS/Linux upgrades always remove the previously installed version. Windows installs use the official ZIP package; see [Windows install method](#windows-install-method).
+> macOS/Linux upgrades remove the previously installed version. On Windows, the script keeps only the selected version and never removes installations it doesn't manage.
 
 ![Checks if PowerShell is up to date](screenshot.png "Checks if PowerShell is up to date")
 
@@ -52,7 +52,7 @@ irm 'https://raw.githubusercontent.com/jonlabelle/pwsh-upstall/refs/heads/main/p
 <details>
 <summary>Windows Install Method</summary>
 
-The Windows script installs the official ZIP package for every selected release.
+The Windows script installs the official ZIP package and keeps **one script-managed version**. Switching major versions or switching between stable and preview replaces the previous managed installation.
 
 | Release     | Package                      | Install location                            |
 | ----------- | ---------------------------- | ------------------------------------------- |
@@ -61,9 +61,10 @@ The Windows script installs the official ZIP package for every selected release.
 
 For ZIP-based installs, the script:
 
-- Requires an existing installation not managed by this script at the target location to be removed manually first.
+- Leaves unmanaged installations untouched. If one occupies the target directory, remove it manually before installing.
 - Extracts the verified ZIP package and adds the install directory to the machine `PATH`. Open a new terminal afterward to pick up the change.
-- Places a `.pwsh-upstall` marker inside the install directory so upgrades and `-Uninstall` can identify it. ZIP installs do not appear in **Installed apps**.
+- Uses a `.pwsh-upstall` marker to identify installations it manages. ZIP installs do not appear in **Installed apps**.
+- Once the selected version is installed, removes other marked installations and their machine `PATH` entries, even if the selected version was already current. Use `-WhatIf` to preview removals. `-Keep` keeps only the downloaded ZIP, not previous installations.
 
 </details>
 
@@ -120,7 +121,7 @@ curl -fsSL https://raw.githubusercontent.com/jonlabelle/pwsh-upstall/refs/heads/
 | Help                                | `-h, --help`      | `Get-Help .\pwsh-upstall-windows.ps1` |
 
 > [!Note]
-> Windows automatically detects x64/arm64 architecture, requires Administrator privileges, and installs to `Program Files\PowerShell\7`.
+> Windows automatically detects x64/arm64 architecture, requires Administrator privileges, and installs to `Program Files\PowerShell\<major>` or `Program Files\PowerShell\<major>-preview`.
 
 ## Environment Token Resolution
 
@@ -227,7 +228,7 @@ sh ./pwsh-upstall-linux.sh
 - **Insufficient disk space**: Free at least 500 MB and rerun the script.
 - **Permission denied**: Run with `sudo` on Linux/macOS or as Administrator on Windows.
 - **TLS connection errors (Windows)**: The script preserves OS-managed TLS defaults (`SystemDefault`). For explicit protocol lists, it adds TLS 1.2 without removing other versions. Check Windows TLS policy if connections still fail.
-- **Process in use (Windows)**: Exit `pwsh.exe` and run from `powershell.exe` instead. Windows installs stop with a list of processes running from the install directory; close them and rerun.
+- **Process in use (Windows)**: Exit `pwsh.exe` and run from `powershell.exe` instead. Close any listed processes running from the target directory or a previous managed installation and rerun.
 - **Unmanaged installation (Windows)**: Remove an existing installation at the target location manually before running the script. `-Uninstall` only removes installations recorded by this script.
 - **Windows options with one-liners**: Download the script and run it with `powershell -File .\pwsh-upstall-windows.ps1 ...`.
 
