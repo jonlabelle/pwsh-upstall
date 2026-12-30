@@ -105,6 +105,7 @@
         - Downloads the ZIP package from GitHub Releases
         - Verifies SHA256 checksums
         - Extracts the ZIP package and updates the machine PATH
+        - Warns about other PowerShell installations and checks both the current session and saved PATH
         - Validates disk space before installation
         - Uses semantic version comparison to detect upgrades
 
@@ -1010,6 +1011,121 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
     }
 
+    function Get-SavedPath
+    {
+        param([string]$Scope)
+
+        return [Environment]::GetEnvironmentVariable('Path', $Scope)
+    }
+
+    function Get-PathPrecedence
+    {
+        param([string]$Path, [string]$InstallDirectory, [switch]$AppendTarget)
+
+        $entries = [ordered]@{}
+        $beforeTarget = $true
+        foreach ($entry in $Path -split ';')
+        {
+            $directory = [Environment]::ExpandEnvironmentVariables($entry).Trim().Trim('"').TrimEnd('\', '/')
+            if ($directory -eq $InstallDirectory)
+            {
+                if (-not $AppendTarget) { $beforeTarget = $false }
+            }
+            elseif ($directory -and -not $entries.Contains($directory))
+            {
+                $entries[$directory] = $beforeTarget
+            }
+        }
+        return $entries
+    }
+
+    function Show-PwshPathConflictWarning
+    {
+        param(
+            [Parameter(Mandatory = $true)][string]$InstallDirectory,
+            [Parameter(Mandatory = $true)][string]$Version,
+            [string[]]$ExcludeDirectory = @(),
+            [switch]$PreviewInstall
+        )
+
+        $target = $InstallDirectory.TrimEnd('\', '/')
+        $machinePath = Get-SavedPath -Scope Machine
+        $userPath = Get-SavedPath -Scope User
+        # Update-MachinePathEntry keeps an existing machine entry but moves the process entry to the end.
+        if ($PreviewInstall) { $machinePath += ";$target" }
+        $lookup = if ($PreviewInstall) { 'would find' } else { 'finds' }
+        $paths = [ordered]@{
+            'Current session PATH' = Get-PathPrecedence -Path $env:Path -InstallDirectory $target -AppendTarget:$PreviewInstall
+            'Saved PATH' = Get-PathPrecedence -Path "$machinePath;$userPath" -InstallDirectory $target
+        }
+
+        $directories = @($paths.Values | ForEach-Object { $_.Keys })
+        $powerShellRoot = Join-Path -Path (Get-ProgramFilesDirectory) -ChildPath 'PowerShell'
+        if (Test-Path -LiteralPath $powerShellRoot -PathType Container)
+        {
+            # Keep the same root spelling as the install records; FullName can expand 8.3 names.
+            $directories += @(Get-ChildItem -LiteralPath $powerShellRoot -Directory |
+                Where-Object { $_.Name -match '^\d+(-preview)?$' } |
+                ForEach-Object { Join-Path -Path $powerShellRoot -ChildPath $_.Name })
+        }
+
+        $appAliasDirectory = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps' }
+        $seen = @{}
+        $others = @()
+        foreach ($directory in $directories)
+        {
+            if ($directory -eq $target -or $directory -in $ExcludeDirectory -or $seen.ContainsKey($directory)) { continue }
+            $seen[$directory] = $true
+
+            $pwshPath = $directory + [System.IO.Path]::DirectorySeparatorChar + 'pwsh.exe'
+            if (-not [System.IO.File]::Exists($pwshPath)) { continue }
+
+            $label = $pwshPath
+            $isAppAlias = $false
+            try
+            {
+                # MSIX execution aliases are zero-byte entries, not the packaged executables.
+                $isAppAlias = $directory -eq $appAliasDirectory -and [System.IO.FileInfo]::new($pwshPath).Length -eq 0
+                if ($isAppAlias)
+                {
+                    $label += ' (app execution alias)'
+                }
+                else
+                {
+                    $productVersion = [string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($pwshPath).ProductVersion
+                    $versionMatch = [regex]::Match($productVersion, '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?')
+                    if ($versionMatch.Success) { $label += " ($($versionMatch.Value))" }
+                }
+            }
+            catch [System.IO.IOException], [System.UnauthorizedAccessException], [System.ComponentModel.Win32Exception], [System.Security.SecurityException]
+            {
+                Write-Verbose "Could not read file details for ${pwshPath}: $_"
+            }
+
+            $earlier = @($paths.Keys | Where-Object { $paths[$_][$directory] })
+            if ($earlier)
+            {
+                Write-Warning "$($earlier -join ' / '): When you type 'pwsh', Windows $lookup $label before PowerShell $Version."
+                if ($isAppAlias)
+                {
+                    Write-Warning "If 'pwsh' opens the Microsoft Store version, check 'pwsh.exe' under 'App execution aliases' in Windows Settings."
+                }
+            }
+            else
+            {
+                $onPath = @($paths.Keys | Where-Object { $paths[$_].Contains($directory) })
+                if (-not $onPath) { $onPath = @('not on PATH') }
+                $others += "$label ($($onPath -join ', '))"
+            }
+        }
+
+        if ($others)
+        {
+            Write-Warning 'Other PowerShell installations:'
+            foreach ($item in $others) { Write-Warning "  $item" }
+        }
+    }
+
     $script:PwshUpstallMarkerName = '.pwsh-upstall'
 
     $arch = Get-OsArch
@@ -1128,6 +1244,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     $zipRecords = @(Get-PwshZipInstallRecord)
     $zipRecord = $zipRecords | Where-Object { $_.Name -ieq $targetDirectoryName } | Select-Object -First 1
     $previousRecords = @($zipRecords | Where-Object { $_.Name -ine $targetDirectoryName })
+    $previousDirectories = @($previousRecords | ForEach-Object { $_.InstallLocation })
     if ((Test-Path -LiteralPath $zipInstallDirectory) -and -not $zipRecord)
     {
         throw "The install directory [$zipInstallDirectory] is not managed by this script. Remove the existing installation manually before installing."
@@ -1151,7 +1268,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     {
         # A matching version on PATH could belong to an unrelated installation.
         $skipInstall = $zipRecord -and $zipRecord.Version -eq $targetVersion -and
-            (Test-Path -LiteralPath (Join-Path -Path $zipInstallDirectory -ChildPath 'pwsh.exe') -PathType Leaf)
+        (Test-Path -LiteralPath (Join-Path -Path $zipInstallDirectory -ChildPath 'pwsh.exe') -PathType Leaf)
     }
 
     if (-not $WhatIfPreference)
@@ -1170,6 +1287,10 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     {
         Write-Warn "PowerShell $installed is already installed; use -Force to reinstall."
         Uninstall-PwshZipInstall -Records $previousRecords
+        if ($zipRecord)
+        {
+            Show-PwshPathConflictWarning -InstallDirectory $zipInstallDirectory -Version $targetVersion -ExcludeDirectory $previousDirectories
+        }
         return
     }
 
@@ -1203,6 +1324,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             Write-Host "  Would upgrade : $upgradeFromVersion to $targetVersion"
         }
         Uninstall-PwshZipInstall -Records $previousRecords
+        Show-PwshPathConflictWarning -InstallDirectory $zipInstallDirectory -Version $targetVersion -PreviewInstall -ExcludeDirectory $previousDirectories
         return
     }
 
@@ -1234,6 +1356,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
             Uninstall-PwshZipInstall -Records $previousRecords
             Write-Success "PowerShell $targetVersion installed successfully to $zipInstallDirectory"
             Write-Info 'Open a new terminal session to pick up the updated machine PATH.'
+            Show-PwshPathConflictWarning -InstallDirectory $zipInstallDirectory -Version $targetVersion
         }
     }
     finally

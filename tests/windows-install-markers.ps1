@@ -1,6 +1,15 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Join-TestOutput
+{
+    # Windows PowerShell can wrap warning text when formatting it with Out-String.
+    ($input | ForEach-Object {
+            if ($_ -is [System.Management.Automation.WarningRecord]) { $_.Message }
+            else { [string]$_ }
+        }) -join "`n"
+}
+
 $scriptPath = Join-Path -Path $PSScriptRoot -ChildPath '..\pwsh-upstall-windows.ps1'
 $tokens = $null
 $parseErrors = $null
@@ -32,6 +41,7 @@ $mocks = @{
     'Show-RemainingPwshUserDirs' = 'function Show-RemainingPwshUserDirs {}'
     'Test-DiskSpace' = 'function Test-DiskSpace { param($Path, $RequiredMB) return $true }'
     'Save-VerifiedAsset' = 'function Save-VerifiedAsset { param($Asset, $ShaAsset, $DestinationDirectory, [switch]$SkipVerification) return $script:testZip }'
+    'Get-SavedPath' = 'function Get-SavedPath { param($Scope) return $script:testSavedPath[$Scope] }'
 }
 
 foreach ($name in $mocks.Keys)
@@ -56,6 +66,9 @@ $script:testInstalledVersion = '7.7.0'
 $script:addedPaths = @()
 $script:removedPaths = @()
 $script:busyDirectory = $null
+$script:testSavedPath = @{ Machine = $installDir; User = '' }
+$originalPath = $env:Path
+$originalLocalAppData = $env:LOCALAPPDATA
 $script:testRelease = [PSCustomObject]@{
     tag_name = 'v7.7.0'
     assets = @([PSCustomObject]@{
@@ -65,6 +78,7 @@ $script:testRelease = [PSCustomObject]@{
 }
 try
 {
+    $env:Path = $installDir
     New-Item -ItemType Directory -Force -Path $script:testRoot | Out-Null
     $packageDir = Join-Path -Path $script:testRoot -ChildPath 'package'
     New-Item -ItemType Directory -Path $packageDir | Out-Null
@@ -83,7 +97,8 @@ try
     if ($failure -notlike '*not managed by this script*') { throw "Unmanaged installation was not protected: $failure" }
     Remove-Item -LiteralPath $installDir -Recurse -Force
 
-    Invoke-PwshUpstallWindows -Force -OutDir $downloadDir
+    $warnings = Invoke-PwshUpstallWindows -Force -OutDir $downloadDir 3>&1 | Join-TestOutput
+    if ($warnings -match "When you type 'pwsh'|Other PowerShell installations") { throw "Warned about the only installation: $warnings" }
     $markerLines = @(Get-Content -LiteralPath $marker | Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') })
     if ($markerLines.Count -ne 1 -or $markerLines[0] -ne '7.7.0') { throw 'Install did not create a marker.' }
     Set-Content -LiteralPath $marker -Value '8.0.0'
@@ -114,8 +129,10 @@ try
     $script:testRelease.tag_name = 'v7.8.0-preview.1'
     $script:testInstalledVersion = $null
 
-    $dryRun = Invoke-PwshUpstallWindows -OutDir $downloadDir -WhatIf 6>&1 | Out-String
+    $dryRun = Invoke-PwshUpstallWindows -OutDir $downloadDir -WhatIf 3>&1 6>&1 | Join-TestOutput
     if ($dryRun -notmatch 'Would remove.*6\.2\.7' -or $dryRun -notmatch 'Would remove.*7\.7\.1') { throw 'WhatIf did not list previous versions.' }
+    if ($dryRun -match [regex]::Escape((Join-Path $installDir 'pwsh.exe'))) { throw 'WhatIf warned about a managed installation it would remove.' }
+    if ($dryRun -notmatch ([regex]::Escape((Join-Path $unmanagedDir 'pwsh.exe')) + ' \(not on PATH\)')) { throw "WhatIf did not warn about an unmanaged installation:`n$dryRun" }
     if ((Test-Path -LiteralPath $previewDir) -or $script:addedPaths -or $script:removedPaths) { throw 'WhatIf changed the installation.' }
 
     $script:busyDirectory = $installDir
@@ -165,6 +182,66 @@ try
         throw 'Cleanup touched an unmanaged installation.'
     }
 
+    $shadowDir = Join-Path -Path $script:testRoot -ChildPath 'shadow'
+    $shadowPwsh = [regex]::Escape((Join-Path $shadowDir 'pwsh.exe'))
+    New-Item -ItemType Directory -Path $shadowDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $shadowDir 'pwsh.exe') -Value 'shadow'
+    $script:testSavedPath.Machine = $previewDir
+    $env:Path = "$shadowDir;$previewDir"
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch "Current session PATH: When you type 'pwsh', Windows finds $shadowPwsh before PowerShell 7\.8\.0-preview\.1" -or $warnings -match 'Saved PATH')
+    {
+        throw "Misreported a session-only PATH conflict: $warnings"
+    }
+
+    $env:Path = "$previewDir;$shadowDir"
+    $script:testSavedPath.Machine = "$shadowDir;$previewDir"
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch "Saved PATH: When you type 'pwsh', Windows finds $shadowPwsh" -or $warnings -match 'Current session PATH') { throw "Misreported a saved PATH conflict: $warnings" }
+
+    $env:Path = "`"$shadowDir\`";$previewDir;$shadowDir"
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch "Current session PATH / Saved PATH: When you type 'pwsh', Windows finds $shadowPwsh" -or [regex]::Matches($warnings, $shadowPwsh).Count -ne 1)
+    {
+        throw "Did not combine duplicate PATH conflicts: $warnings"
+    }
+
+    $env:Path = $previewDir
+    $script:testSavedPath.Machine = $previewDir
+    $script:testSavedPath.User = $shadowDir
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -match "When you type 'pwsh'" -or $warnings -notmatch "$shadowPwsh \(Saved PATH\)") { throw "Misreported a later user PATH entry: $warnings" }
+
+    $env:Path = "$previewDir;$shadowDir"
+    $script:testSavedPath.Machine = ''
+    $warnings = Invoke-PwshUpstallWindows -Force -WhatIf -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch "Current session PATH: When you type 'pwsh', Windows would find $shadowPwsh" -or $warnings -match 'Saved PATH' -or $env:Path -ne "$previewDir;$shadowDir")
+    {
+        throw "WhatIf did not preview the separate session and machine PATH updates: $warnings"
+    }
+
+    $env:LOCALAPPDATA = $script:testRoot
+    $windowsApps = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+    New-Item -ItemType Directory -Path $windowsApps -Force | Out-Null
+    $aliasPath = Join-Path $windowsApps 'pwsh.exe'
+    New-Item -ItemType File -Path $aliasPath | Out-Null
+    $script:testSavedPath.Machine = $previewDir
+    $script:testSavedPath.User = $windowsApps
+    $env:Path = "$windowsApps;$previewDir"
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch "Current session PATH: .* $([regex]::Escape($aliasPath)) \(app execution alias\) before PowerShell" -or
+        $warnings -notmatch 'Microsoft Store.*App execution aliases')
+    {
+        throw "Missing guidance for an earlier Windows app execution alias: $warnings"
+    }
+
+    $env:Path = "$previewDir;$windowsApps"
+    $warnings = Invoke-PwshUpstallWindows -OutDir $downloadDir 3>&1 6>$null | Join-TestOutput
+    if ($warnings -notmatch '\(app execution alias\)' -or $warnings -match 'Microsoft Store|When you type')
+    {
+        throw "Misreported a later Windows app execution alias: $warnings"
+    }
+
     Invoke-PwshUpstallWindows -Uninstall -WhatIf
     if (-not (Test-Path -LiteralPath $previewDir)) { throw 'WhatIf removed the installation.' }
     Invoke-PwshUpstallWindows -Uninstall
@@ -174,5 +251,6 @@ try
 }
 finally
 {
-    if (Test-Path -LiteralPath $script:testRoot) { Remove-Item -LiteralPath $script:testRoot -Recurse -Force }
+    $env:Path = $originalPath
+    $env:LOCALAPPDATA = $originalLocalAppData
 }

@@ -65,6 +65,7 @@ For ZIP-based installs, the script:
 - Extracts the verified ZIP package and adds the install directory to the machine `PATH`. Open a new terminal afterward to pick up the change.
 - Uses a `.pwsh-upstall` marker to identify installations it manages. ZIP installs do not appear in **Installed apps**.
 - Once the selected version is installed, removes other marked installations and their machine `PATH` entries, even if the selected version was already current. Use `-WhatIf` to preview removals. `-Keep` keeps only the downloaded ZIP, not previous installations.
+- Warns if Windows finds another copy of `pwsh` before the installed version in the current session's `PATH` or the saved `PATH` (machine, then user). Lists other installations it finds, even those not on `PATH`.
 
 </details>
 
@@ -229,6 +230,7 @@ sh ./pwsh-upstall-linux.sh
 - **Permission denied**: Run with `sudo` on Linux/macOS or as Administrator on Windows.
 - **TLS connection errors (Windows)**: The script preserves OS-managed TLS defaults (`SystemDefault`). For explicit protocol lists, it adds TLS 1.2 without removing other versions. Check Windows TLS policy if connections still fail.
 - **Process in use (Windows)**: Exit `pwsh.exe` and run from `powershell.exe` instead. Close any listed processes running from the target directory or a previous managed installation and rerun.
+- **`pwsh` opens the Microsoft Store version (Windows)**: Open a new terminal first. If `pwsh` still opens the Store version, search Windows Settings for **App execution aliases** and turn off the `pwsh.exe` alias. This leaves the Store app installed.
 - **Unmanaged installation (Windows)**: Remove an existing installation at the target location manually before running the script. `-Uninstall` only removes installations recorded by this script.
 - **Windows options with one-liners**: Download the script and run it with `powershell -File .\pwsh-upstall-windows.ps1 ...`.
 
